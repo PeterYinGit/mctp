@@ -229,6 +229,7 @@ struct peer {
 	uint8_t pool_start;
 
 	struct {
+		sd_event_source *routing_table_source;
 		sd_event_source **sources;
 	} bridge_ep_poll;
 };
@@ -2178,6 +2179,15 @@ static int remove_peer(struct peer *peer)
 		sd_event_source_unref(peer->recovery.source);
 	}
 
+	if (peer->bridge_ep_poll.routing_table_source) {
+		sd_event_source_set_enabled(
+			peer->bridge_ep_poll.routing_table_source,
+			SD_EVENT_OFF);
+		sd_event_source_unref(
+			peer->bridge_ep_poll.routing_table_source);
+		peer->bridge_ep_poll.routing_table_source = NULL;
+	}
+
 	if (peer->pool_size) {
 		remove_bridged_peers(peer);
 		free(peer->bridge_ep_poll.sources);
@@ -2232,6 +2242,10 @@ static void free_peers(struct ctx *ctx)
 		free(peer->vdm_types);
 		free(peer->uuid);
 		free(peer->path);
+		if (peer->bridge_ep_poll.routing_table_source) {
+			sd_event_source_unref(
+				peer->bridge_ep_poll.routing_table_source);
+		}
 		free(peer->bridge_ep_poll.sources);
 		sd_bus_slot_unref(peer->slot_obmc_endpoint);
 		sd_bus_slot_unref(peer->slot_cc_endpoint);
@@ -6395,7 +6409,7 @@ exit:
 	return rc;
 }
 
-static int bridge_poll_start(struct peer *bridge)
+static int bridge_ep_poll_start(struct peer *bridge, uint64_t initial_delay)
 {
 	mctp_eid_t pool_start = bridge->pool_start;
 	mctp_eid_t pool_size = bridge->pool_size;
@@ -6427,14 +6441,236 @@ static int bridge_poll_start(struct peer *bridge)
 		pctx->poll_eid = pool_start + i;
 		rc = mctp_ops.sd_event.add_time_relative(
 			ctx->event, &bridge->bridge_ep_poll.sources[i],
-			CLOCK_MONOTONIC, ctx->endpoint_poll, 0,
-			peer_endpoint_poll, pctx);
+			CLOCK_MONOTONIC, initial_delay, 0, peer_endpoint_poll,
+			pctx);
 		if (rc < 0) {
 			warnx("Failed to setup poll event source for eid %d",
 			      (pool_start + i));
 			free(pctx);
 			continue;
 		}
+	}
+
+	return 0;
+}
+
+static int query_bridge_routing_table(struct peer *bridge)
+{
+	uint8_t entry_handle = 0, next_handle = 0;
+	const unsigned int max_iter = 256;
+	unsigned int iter = 0;
+	bool seen[256] = { false };
+	uint16_t pool_start, pool_end;
+	struct net *n;
+	int rc = 0;
+
+	if (!bridge || !bridge->pool_size)
+		return 0;
+
+	n = lookup_net(bridge->ctx, bridge->net);
+	if (!n)
+		return -EPROTO;
+
+	pool_start = bridge->pool_start;
+	pool_end = pool_start + bridge->pool_size - 1;
+
+	while (next_handle != 0xff) {
+		struct mctp_ctrl_cmd_get_routing_table req = { 0 };
+		struct mctp_ctrl_resp_get_routing_table *resp = NULL;
+		struct mctp_ctrl_cmd cmd = { 0 };
+		size_t offset;
+		uint8_t iid;
+
+		if (++iter > max_iter) {
+			warnx("Bridge (eid %u) routing table pagination exceeded %u iterations",
+			      bridge->eid, max_iter);
+			return -EPROTO;
+		}
+
+		iid = mctp_next_iid(bridge->ctx);
+		mctp_ctrl_msg_hdr_init_req(
+			&req.ctrl_hdr, iid,
+			MCTP_CTRL_CMD_GET_ROUTING_TABLE_ENTRIES);
+		req.entry_handle = entry_handle;
+		mctp_ctrl_cmd_init_from_req_type(&cmd, req);
+		cmd.disable_retry = true;
+
+		rc = endpoint_query_peer(bridge, &cmd);
+		if (rc < 0) {
+			mctp_ctrl_cmd_free(&cmd);
+			return rc;
+		}
+
+		rc = mctp_ctrl_validate_response(
+			&cmd, sizeof(*resp), peer_tostr_short(bridge), iid,
+			MCTP_CTRL_CMD_GET_ROUTING_TABLE_ENTRIES);
+		if (rc) {
+			if (rc == -ECONNREFUSED &&
+			    cmd.resp_len >= MCTP_CTRL_ERROR_RESP_LEN) {
+				const struct mctp_ctrl_resp *err_resp =
+					cmd.resp;
+				if (err_resp->completion_code ==
+				    MCTP_CTRL_CC_ERROR_UNSUPPORTED_CMD) {
+					rc = -ENOTSUP;
+				}
+			}
+			mctp_ctrl_cmd_free(&cmd);
+			return rc;
+		}
+
+		resp = cmd.resp;
+		next_handle = resp->next_entry_handle;
+		offset = sizeof(*resp);
+
+		for (uint8_t i = 0; i < resp->number_of_entries; i++) {
+			const struct get_routing_table_entry *entry;
+			size_t entry_len;
+			uint8_t entry_type;
+			mctp_eid_t child_eid;
+
+			if (offset + sizeof(*entry) > cmd.resp_len) {
+				warnx("Truncated routing table entry from bridge eid %u",
+				      bridge->eid);
+				mctp_ctrl_cmd_free(&cmd);
+				return -EMSGSIZE;
+			}
+
+			entry = (const struct get_routing_table_entry
+					 *)((const uint8_t *)cmd.resp + offset);
+			entry_len = sizeof(*entry) + entry->phys_address_size;
+			if (offset + entry_len > cmd.resp_len) {
+				warnx("Truncated routing table phys addr from bridge eid %u",
+				      bridge->eid);
+				mctp_ctrl_cmd_free(&cmd);
+				return -EMSGSIZE;
+			}
+			offset += entry_len;
+
+			entry_type =
+				GET_MCTP_ROUTING_ENTRY_TYPE(entry->entry_type);
+			if (entry->eid_range_size != 1 ||
+			    (entry_type != MCTP_ROUTING_ENTRY_TYPE_SINGLE_EP &&
+			     entry_type !=
+				     MCTP_ROUTING_ENTRY_TYPE_SINGLE_BRIDGE_EP)) {
+				continue;
+			}
+
+			child_eid = entry->starting_eid;
+			if (child_eid == bridge->eid ||
+			    child_eid < pool_start || child_eid > pool_end) {
+				continue;
+			}
+
+			seen[child_eid] = true;
+		}
+
+		mctp_ctrl_cmd_free(&cmd);
+
+		if ((next_handle == 0 && entry_handle != 0) ||
+		    next_handle == entry_handle) {
+			warnx("Bridge (eid %u) invalid next routing table handle 0x%02x",
+			      bridge->eid, next_handle);
+			return -ERANGE;
+		}
+		entry_handle = next_handle;
+	}
+
+	/* Remove downstream peers no longer present in the routing table */
+	for (uint16_t eid = pool_start; eid <= pool_end; eid++) {
+		struct peer *existing = n->peers[eid];
+		if (existing && !seen[eid]) {
+			if (bridge->ctx->verbose) {
+				fprintf(stderr,
+					"Bridge (eid %u) removing absent downstream eid %u\n",
+					bridge->eid, eid);
+			}
+			remove_peer(existing);
+		}
+	}
+
+	/* Add and publish newly discovered downstream peers */
+	for (uint16_t eid = pool_start; eid <= pool_end; eid++) {
+		struct peer *child = NULL;
+		int prc;
+
+		if (!seen[eid] || n->peers[eid])
+			continue;
+
+		prc = add_peer(bridge->ctx, &(bridge->phys), (mctp_eid_t)eid,
+			       bridge->net, &child, true);
+		if (prc < 0) {
+			warnx("Bridge eid %u: failed to add downstream eid %u: %s",
+			      bridge->eid, eid, strerror(-prc));
+			continue;
+		}
+
+		prc = setup_added_peer(child);
+		if (prc < 0) {
+			warnx("Bridge eid %u: failed to setup downstream eid %u",
+			      bridge->eid, eid);
+			continue;
+		}
+
+		if (bridge->ctx->verbose) {
+			fprintf(stderr,
+				"Bridge (eid %u) discovered downstream eid %u via routing table\n",
+				bridge->eid, eid);
+		}
+	}
+
+	return 0;
+}
+
+static int bridge_routing_table_poll(sd_event_source *s, uint64_t usec,
+				     void *userdata)
+{
+	struct peer *bridge = userdata;
+	int rc;
+
+	if (!bridge)
+		return 0;
+
+	rc = query_bridge_routing_table(bridge);
+	if (rc == -ENOTSUP) {
+		if (bridge->ctx->verbose) {
+			fprintf(stderr,
+				"Bridge (eid %u) does not support Get Routing Table Entries, falling back to per-EID polling\n",
+				bridge->eid);
+		}
+		if (bridge->bridge_ep_poll.routing_table_source) {
+			sd_event_source_set_enabled(
+				bridge->bridge_ep_poll.routing_table_source,
+				SD_EVENT_OFF);
+			sd_event_source_unref(
+				bridge->bridge_ep_poll.routing_table_source);
+			bridge->bridge_ep_poll.routing_table_source = NULL;
+		}
+		bridge_ep_poll_start(bridge, 0);
+		return 0;
+	}
+
+	if (rc < 0 && bridge->ctx->verbose) {
+		warnx("Bridge (eid %u) routing table poll failed: %s",
+		      bridge->eid, strerror(-rc));
+	}
+
+	peer_reschedule_poll(s, bridge->ctx->endpoint_poll);
+	return 0;
+}
+
+static int bridge_poll_start(struct peer *bridge)
+{
+	struct ctx *ctx = bridge->ctx;
+	int rc;
+
+	rc = mctp_ops.sd_event.add_time_relative(
+		ctx->event, &bridge->bridge_ep_poll.routing_table_source,
+		CLOCK_MONOTONIC, ctx->endpoint_poll, 0,
+		bridge_routing_table_poll, bridge);
+	if (rc < 0) {
+		warnx("Failed to setup routing table poll for bridge (eid %u): %s",
+		      bridge->eid, strerror(-rc));
+		return rc;
 	}
 
 	return 0;

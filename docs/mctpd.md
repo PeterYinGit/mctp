@@ -472,17 +472,22 @@ This setting determines the maximum EID pool size that a bridge peer may request
 via their Set Endpoint ID response. Requests larger than this size will be
 truncated.
 
-#### `endpoint_poll_ms`: Periodic polling interval for briged peers.
+#### `endpoint_poll_ms`: Periodic polling interval for bridged peers.
 
 * type: integer, in milliseconds
 * default: 0
 
-This is periodic polling interval time in milliseconds, which bus owner/bridge
-needs to perform to identify accessible bridged eid among the allocated pool
-space. Value should be between [```0.5 * TRECLAIM (5)```- ```10```] seconds.
-Such periodic polling is common for all the briged endpoints among allocated
-pool space [`.PoolStart` - `.PoolEnd`] of the bridge.
-Polling could be provisioned to be disabled via setting the value as ```0```.
+This is periodic polling interval time in milliseconds, which bus owner
+uses to discover and track accessible bridged endpoints among a bridge's
+allocated pool space [`.PoolStart` - `.PoolEnd`]. Value should be between
+`2500` and `10000` milliseconds (`0.5 * TRECLAIM` to `10` seconds).
+Setting the value to `0` disables polling.
+
+When enabled, `mctpd` queries the bridge periodically using Get Routing Table
+Entries (`0x0A`, DSP0236 section 12.11) to add newly present downstream
+endpoints and remove endpoints no longer in the routing table. If the bridge
+reports that Get Routing Table Entries is unsupported (`0x05`), `mctpd` falls
+back to per-EID Get Endpoint ID (`0x02`) polling across the pool range.
 
 ### `[[interface]]`: per-interface configuration
 

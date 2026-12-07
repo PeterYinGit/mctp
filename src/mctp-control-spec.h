@@ -167,6 +167,16 @@ struct get_routing_table_entry {
 	uint8_t phys_address_size;
 } __attribute__((__packed__));
 
+/* DSP0236 Table 27: Routing Table Entry Type (bits 7:6 of entry_type) */
+#define MCTP_ROUTING_ENTRY_TYPE_SHIFT 6
+#define MCTP_ROUTING_ENTRY_TYPE_MASK 0x3
+#define MCTP_ROUTING_ENTRY_TYPE_SINGLE_EP 0x0
+#define MCTP_ROUTING_ENTRY_TYPE_BRIDGE_RANGE 0x1
+#define MCTP_ROUTING_ENTRY_TYPE_SINGLE_BRIDGE_EP 0x2
+#define MCTP_ROUTING_ENTRY_TYPE_BRIDGE_RANGE_ONLY 0x3
+#define GET_MCTP_ROUTING_ENTRY_TYPE(x) \
+	(((x) >> MCTP_ROUTING_ENTRY_TYPE_SHIFT) & MCTP_ROUTING_ENTRY_TYPE_MASK)
+
 struct mctp_ctrl_resp_prepare_discovery {
 	struct mctp_ctrl_msg_hdr ctrl_hdr;
 	uint8_t completion_code;

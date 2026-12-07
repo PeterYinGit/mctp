@@ -2296,6 +2296,140 @@ async def test_bridged_endpoint_poll_continue(
     assert res == 0
 
 
+async def test_bridged_routing_table_poll(
+    dbus, sysnet, nursery, autojump_clock
+):
+    """Test that bridged endpoints are discovered and removed via periodic
+    Get Routing Table Entries (0x0A) polling without per-EID Get Endpoint ID
+    probing.
+    """
+    poll_interval = 2500
+    config = f"""
+    [bus-owner]
+    endpoint_poll_ms = {poll_interval}
+    """
+
+    mctpd = MctpdWrapper(dbus, sysnet, config=config)
+    await mctpd.start_mctpd(nursery)
+
+    iface = mctpd.system.interfaces[0]
+    mctp = await mctpd_mctp_iface_obj(dbus, iface)
+    get_eid_probes = 0
+
+    class RoutingTableBridge(Endpoint):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.active_eids = []
+            self.include_range_entry = True
+
+        async def handle_mctp_control(self, sock, src_addr, msg):
+            flags, opcode = msg[0:2]
+            if opcode == 0x0A:  # Get Routing Table Entries
+                handle = msg[2]
+                entries = []
+                # Bridge self entry (type 10b = single bridge EP)
+                entries.append(bytes([1, self.eid, 0x80, 0x02, 0x0E, 0]))
+                # Optional sub-bridge EID range entry (type 01b, size > 1)
+                if self.include_range_entry and self.allocated_pool:
+                    pool_start, pool_size = self.allocated_pool
+                    if pool_size >= 2:
+                        entries.append(
+                            bytes([2, pool_start, 0x40, 0x02, 0x0E, 0])
+                        )
+                # Active single downstream endpoints (type 00b)
+                for child_eid in self.active_eids:
+                    entries.append(bytes([1, child_eid, 0x00, 0x02, 0x0E, 0]))
+
+                if handle >= len(entries):
+                    resp = bytes([flags & 0x1F, opcode, 0x00, 0xFF, 0])
+                else:
+                    next_h = 0xFF if handle + 1 >= len(entries) else handle + 1
+                    resp = (
+                        bytes([flags & 0x1F, opcode, 0x00, next_h, 1])
+                        + entries[handle]
+                    )
+                dst_addr = MCTPSockAddr.for_ep_resp(
+                    self, src_addr, sock.addr_ext
+                )
+                await sock.send(dst_addr, resp)
+                return
+            return await super().handle_mctp_control(sock, src_addr, msg)
+
+    class TrackedDownstreamEndpoint(Endpoint):
+        async def handle_mctp_control(self, sock, src_addr, msg):
+            flags, opcode = msg[0:2]
+            if opcode == 0x02:  # Get Endpoint ID
+                nonlocal get_eid_probes
+                get_eid_probes += 1
+            return await super().handle_mctp_control(sock, src_addr, msg)
+
+    bridge = RoutingTableBridge(iface, bytes([0x1E]), types=[0, 1])
+    bep0 = TrackedDownstreamEndpoint(iface, bytes(), types=[0, 1])
+    bep1 = TrackedDownstreamEndpoint(iface, bytes(), types=[0, 1])
+    mctpd.network.add_endpoint(bridge)
+    mctpd.network.add_endpoint(bep0)
+    mctpd.network.add_endpoint(bep1)
+    bridge.add_bridged_ep(bep0)
+    bridge.add_bridged_ep(bep1)
+
+    mctp_obj = await dbus.get_proxy_object(MCTPD_C, MCTPD_MCTP_P)
+    mctp_objmgr = await mctp_obj.get_interface(DBUS_OBJECT_MANAGER_I)
+    added_paths = []
+    removed_paths = []
+    ep_added_sem = trio.Semaphore(initial_value=0)
+    ep_removed_sem = trio.Semaphore(initial_value=0)
+
+    def on_added(ep_path, content):
+        if MCTPD_ENDPOINT_I in content:
+            added_paths.append(ep_path)
+            ep_added_sem.release()
+
+    def on_removed(ep_path, interfaces):
+        if MCTPD_ENDPOINT_I in interfaces:
+            removed_paths.append(ep_path)
+            ep_removed_sem.release()
+
+    await mctp_objmgr.on_interfaces_added(on_added)
+    await mctp_objmgr.on_interfaces_removed(on_removed)
+
+    (bridge_eid, _, _, new) = await mctp.call_assign_endpoint(bridge.lladdr)
+    assert new
+    assert bridge_eid == bridge.eid
+    # Consume the bridge endpoint InterfacesAdded event
+    await ep_added_sem.acquire()
+    added_paths.clear()
+
+    # Initially only bep0 is active in the bridge routing table
+    bridge.active_eids = [bep0.eid]
+
+    with trio.move_on_after(poll_interval / 1000 * 2) as cs:
+        await ep_added_sem.acquire()
+    assert not cs.cancelled_caught
+    assert added_paths == [
+        f"/au/com/codeconstruct/mctp1/networks/1/endpoints/{bep0.eid}"
+    ]
+    assert get_eid_probes == 0
+
+    # Hot-plug bep1 and hot-unplug bep0
+    bridge.active_eids = [bep1.eid]
+
+    with trio.move_on_after(poll_interval / 1000 * 2) as cs:
+        await ep_added_sem.acquire()
+        await ep_removed_sem.acquire()
+    assert not cs.cancelled_caught
+    assert (
+        f"/au/com/codeconstruct/mctp1/networks/1/endpoints/{bep1.eid}"
+        in added_paths
+    )
+    assert removed_paths == [
+        f"/au/com/codeconstruct/mctp1/networks/1/endpoints/{bep0.eid}"
+    ]
+    assert get_eid_probes == 0
+
+    res = await mctpd.stop_mctpd()
+    assert res == 0
+
+
 async def test_iface_config_none(dbus, sysnet, nursery):
     """Test that our interface config tests are functional"""
     config = """
